@@ -19,6 +19,9 @@ based on the upstream `v5.0` branch (Flink 1.19 compatible).
 - **Kinesis GetRecords fetch interval** ([FLINK-36947](https://issues.apache.org/jira/browse/FLINK-36947)):
   Fixes excessive `GetRecords` calls on idle Kinesis sources causing throttling.
   Adds a configurable `READER_NONEMPTY_RECORDS_FETCH_INTERVAL` for non-empty record polling.
+- **Kinesis reader waits for the next scheduled fetch** (`5.0.0-LYFT-2`):
+  Between `GetRecords` calls the polling reader waits inside `fetch()` until a shard is due,
+  instead of sleeping 1 ms and handing an empty batch to the source reader each time.
 
 ### Versioning
 
