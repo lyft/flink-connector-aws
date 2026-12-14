@@ -35,6 +35,7 @@ import software.amazon.awssdk.services.kinesis.model.Record;
 import software.amazon.awssdk.services.kinesis.model.ResourceNotFoundException;
 
 import javax.annotation.Nullable;
+import javax.annotation.concurrent.GuardedBy;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -48,6 +49,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static java.util.Collections.singleton;
 
@@ -69,6 +73,19 @@ public abstract class KinesisShardSplitReaderBase
 
     private final Map<KinesisShardSplitState, Long> scheduledFetchTimes = new WeakHashMap<>();
 
+    /**
+     * Longest wait in {@link #fetch()} when no assigned split has a scheduled fetch time (nothing
+     * assigned, or everything paused). Split changes and pause/resume call {@link #wakeUp()}, so
+     * this only bounds the wait.
+     */
+    private static final long IDLE_WAIT_MILLIS = 100L;
+
+    private final ReentrantLock wakeUpLock = new ReentrantLock();
+    private final Condition wakeUpCondition = wakeUpLock.newCondition();
+
+    @GuardedBy("wakeUpLock")
+    private boolean wokenUp;
+
     protected KinesisShardSplitReaderBase(
             Map<String, KinesisShardMetrics> shardMetricGroupMap, Configuration configuration) {
         this.shardMetricGroupMap = shardMetricGroupMap;
@@ -84,22 +101,21 @@ public abstract class KinesisShardSplitReaderBase
 
     @Override
     public RecordsWithSplitIds<Record> fetch() throws IOException {
-        KinesisShardSplitState splitState = assignedSplits.poll();
+        KinesisShardSplitState splitState = pollNextReadySplit();
 
-        // When there are no assigned splits, return quickly
-        if (skipWhenNoAssignedSplit(splitState)) {
-            return INCOMPLETE_SHARD_EMPTY_RECORDS;
-        }
-
-        if (skipUntilScheduledFetchTime(splitState)) {
-            assignedSplits.add(splitState);
-            return INCOMPLETE_SHARD_EMPTY_RECORDS;
-        }
-
-        // When assigned splits have been paused, skip the split
-        if (pausedSplitIds.contains(splitState.getSplitId())) {
-            assignedSplits.add(splitState);
-            return INCOMPLETE_SHARD_EMPTY_RECORDS;
+        if (splitState == null) {
+            // Nothing can be fetched right now. Wait here until a split is due instead of
+            // returning an empty batch: every batch returned from fetch(), empty or not, is put
+            // on the handover queue and wakes up the source reader thread.
+            if (waitUntilWokenUp(millisUntilNextReadySplit())) {
+                // wakeUp() was called: return promptly so that the fetcher can run its
+                // pending task (e.g. a split assignment or a pause/resume).
+                return INCOMPLETE_SHARD_EMPTY_RECORDS;
+            }
+            splitState = pollNextReadySplit();
+            if (splitState == null) {
+                return INCOMPLETE_SHARD_EMPTY_RECORDS;
+            }
         }
 
         RecordBatch recordBatch;
@@ -149,46 +165,73 @@ public abstract class KinesisShardSplitReaderBase
                 recordBatch.isCompleted());
     }
 
-    private boolean skipWhenNoAssignedSplit(KinesisShardSplitState splitState) throws IOException {
-        if (splitState == null) {
-            try {
-                // Small sleep to prevent busy polling
-                Thread.sleep(1);
-                return true;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("Sleep was interrupted while skipping no assigned split", e);
+    /**
+     * Removes and returns the next assigned split that can be fetched from now, i.e. one that is
+     * neither paused nor waiting for its scheduled fetch time. Splits that are not ready keep their
+     * relative order. Returns null if no split is ready.
+     */
+    @Nullable
+    private KinesisShardSplitState pollNextReadySplit() {
+        long now = System.currentTimeMillis();
+        for (int i = assignedSplits.size(); i > 0; i--) {
+            KinesisShardSplitState splitState = assignedSplits.poll();
+            if (!pausedSplitIds.contains(splitState.getSplitId())
+                    && scheduledFetchTimes.getOrDefault(splitState, 0L) <= now) {
+                return splitState;
             }
+            assignedSplits.add(splitState);
         }
-
-        return false;
+        return null;
     }
 
-    private boolean skipUntilScheduledFetchTime(KinesisShardSplitState splitState)
-            throws IOException {
-        if (scheduledFetchTimes.containsKey(splitState)
-                && scheduledFetchTimes.get(splitState) > System.currentTimeMillis()) {
-            try {
-                // Small sleep to prevent busy polling
-                Thread.sleep(1);
-                return true;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException(
-                        "Sleep was interrupted while skipping until scheduled fetch record time",
-                        e);
+    /**
+     * Returns how long to wait until the earliest scheduled fetch time of the assigned splits that
+     * are not paused. When there is no such split (nothing assigned, or everything paused), only
+     * {@link #wakeUp()} can change that, so {@link #IDLE_WAIT_MILLIS} is returned as an upper bound
+     * on the wait.
+     */
+    private long millisUntilNextReadySplit() {
+        long earliest = Long.MAX_VALUE;
+        for (KinesisShardSplitState splitState : assignedSplits) {
+            if (!pausedSplitIds.contains(splitState.getSplitId())) {
+                earliest = Math.min(earliest, scheduledFetchTimes.getOrDefault(splitState, 0L));
             }
         }
+        if (earliest == Long.MAX_VALUE) {
+            return IDLE_WAIT_MILLIS;
+        }
+        return Math.max(0L, earliest - System.currentTimeMillis());
+    }
 
-        return false;
+    /**
+     * Blocks the fetcher thread for up to the given time, or until {@link #wakeUp()} is called.
+     *
+     * @return true if the wait ended because of a wake-up, false if the time elapsed
+     */
+    private boolean waitUntilWokenUp(long maxWaitMillis) throws IOException {
+        wakeUpLock.lock();
+        try {
+            long remainingNanos = TimeUnit.MILLISECONDS.toNanos(maxWaitMillis);
+            while (!wokenUp && remainingNanos > 0) {
+                remainingNanos = wakeUpCondition.awaitNanos(remainingNanos);
+            }
+            boolean result = wokenUp;
+            wokenUp = false;
+            return result;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while waiting for the next scheduled fetch", e);
+        } finally {
+            wakeUpLock.unlock();
+        }
     }
 
     /**
      * Schedules next fetch time, to be called immediately on the result of a fetchRecords() call.
      *
      * <p>If recordBatch does not contain records, next fetchRecords() is scheduled using the
-     * empty-records interval. Before scheduled time, fetcher thread will skip fetching (and have
-     * small sleep) for the split.
+     * empty-records interval. Before the scheduled time the split is skipped; when no split is
+     * ready the fetcher thread waits for the earliest scheduled time.
      *
      * <p>If recordBatch is not empty, next fetchRecords() is scheduled using the nonempty-records
      * interval to respect the Kinesis per-shard rate limit of 5 GetRecords calls per second.
@@ -232,7 +275,15 @@ public abstract class KinesisShardSplitReaderBase
 
     @Override
     public void wakeUp() {
-        // Do nothing because we don't have any sleep mechanism
+        // Called from other threads. Ends the wait in fetch(), or makes the next one return
+        // immediately if the fetcher thread is not waiting right now.
+        wakeUpLock.lock();
+        try {
+            wokenUp = true;
+            wakeUpCondition.signalAll();
+        } finally {
+            wakeUpLock.unlock();
+        }
     }
 
     @Override
