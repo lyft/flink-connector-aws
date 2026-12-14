@@ -1,15 +1,19 @@
 package org.apache.flink.connector.kinesis.source.reader;
 
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
 import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
 import org.apache.flink.connector.kinesis.source.metrics.KinesisShardMetrics;
 import org.apache.flink.connector.kinesis.source.split.KinesisShardSplit;
 import org.apache.flink.connector.kinesis.source.split.KinesisShardSplitState;
 import org.apache.flink.metrics.testutils.MetricListener;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import software.amazon.awssdk.core.SdkBytes;
+import software.amazon.awssdk.services.kinesis.model.Record;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -17,12 +21,14 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.apache.flink.connector.kinesis.source.config.KinesisSourceConfigOptions.READER_EMPTY_RECORDS_FETCH_INTERVAL;
+import static org.apache.flink.connector.kinesis.source.config.KinesisSourceConfigOptions.READER_NONEMPTY_RECORDS_FETCH_INTERVAL;
 import static org.apache.flink.connector.kinesis.source.config.KinesisSourceConfigOptions.SHARD_GET_RECORDS_MAX;
 import static org.apache.flink.connector.kinesis.source.util.TestUtil.generateShardId;
 import static org.apache.flink.connector.kinesis.source.util.TestUtil.getTestSplit;
@@ -131,6 +137,95 @@ class KinesisShardSplitReaderBaseTest {
                         });
     }
 
+    @Test
+    public void testFetchWaitsForScheduledFetchTimeInsteadOfReturningEmptyBatches()
+            throws Exception {
+        Configuration configuration = newConfigurationForTest();
+        configuration.set(READER_NONEMPTY_RECORDS_FETCH_INTERVAL, Duration.ofMillis(300));
+
+        List<KinesisShardSplit> shardSplits = createShardSplits(1);
+        RecordReturningReader reader =
+                new RecordReturningReader(getShardMetrics(shardSplits), configuration);
+        reader.handleSplitsChanges(new SplitsAddition<>(shardSplits));
+
+        // Every fetch() returns records: the second one waits out the interval inside fetch()
+        // instead of handing empty batches to the source reader in the meantime.
+        assertThat(reader.fetch().nextSplit()).isNotNull();
+        long start = System.nanoTime();
+        RecordsWithSplitIds<Record> second = reader.fetch();
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+        assertThat(second.nextSplit()).isNotNull();
+        assertThat(second.nextRecordFromSplit()).isNotNull();
+        assertThat(elapsedMillis).isBetween(250L, 300L + 250L);
+        assertThat(reader.getFetchRecordsCallTimestamps().values().iterator().next().size())
+                .isEqualTo(2);
+    }
+
+    @Test
+    public void testWakeUpEndsWaitForScheduledFetchTime() throws Exception {
+        Configuration configuration = newConfigurationForTest();
+        configuration.set(READER_NONEMPTY_RECORDS_FETCH_INTERVAL, Duration.ofSeconds(60));
+
+        List<KinesisShardSplit> shardSplits = createShardSplits(1);
+        RecordReturningReader reader =
+                new RecordReturningReader(getShardMetrics(shardSplits), configuration);
+        reader.handleSplitsChanges(new SplitsAddition<>(shardSplits));
+        reader.fetch();
+
+        CompletableFuture<RecordsWithSplitIds<Record>> waitingFetch =
+                CompletableFuture.supplyAsync(
+                        () -> {
+                            try {
+                                return reader.fetch();
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
+                            }
+                        });
+        Thread.sleep(100);
+        assertThat(waitingFetch.isDone()).isFalse();
+
+        reader.wakeUp();
+
+        // The woken-up fetch returns an empty batch promptly and does not call GetRecords.
+        assertThat(waitingFetch.get(5, TimeUnit.SECONDS).nextSplit()).isNull();
+        assertThat(reader.getFetchRecordsCallTimestamps().values().iterator().next().size())
+                .isEqualTo(1);
+    }
+
+    @Test
+    public void testFetchDoesNotWaitForDeferredSplitWhenAnotherSplitIsReady() throws Exception {
+        Configuration configuration = newConfigurationForTest();
+        configuration.set(READER_NONEMPTY_RECORDS_FETCH_INTERVAL, Duration.ofSeconds(60));
+
+        List<KinesisShardSplit> shardSplits = createShardSplits(2);
+        RecordReturningReader reader =
+                new RecordReturningReader(getShardMetrics(shardSplits), configuration);
+        reader.handleSplitsChanges(new SplitsAddition<>(shardSplits.subList(0, 1)));
+        reader.fetch();
+
+        // The first split is now deferred for a minute; a newly assigned split is read at once.
+        reader.handleSplitsChanges(new SplitsAddition<>(shardSplits.subList(1, 2)));
+        long start = System.nanoTime();
+        RecordsWithSplitIds<Record> records = reader.fetch();
+
+        assertThat(records.nextSplit()).isEqualTo(shardSplits.get(1).splitId());
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isLessThan(1000L);
+    }
+
+    @Test
+    public void testFetchWithoutAssignedSplitsReturnsEmptyBatchAfterBoundedWait() throws Exception {
+        RecordReturningReader reader =
+                new RecordReturningReader(Collections.emptyMap(), newConfigurationForTest());
+
+        long start = System.nanoTime();
+        RecordsWithSplitIds<Record> records = reader.fetch();
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+        assertThat(records.nextSplit()).isNull();
+        assertThat(elapsedMillis).isBetween(50L, 1000L);
+    }
+
     private static CountingReader buildReader(
             Class<? extends CountingReader> readerClass,
             Configuration configuration,
@@ -203,6 +298,25 @@ class KinesisShardSplitReaderBaseTest {
         protected RecordBatch fetchRecords(KinesisShardSplitState splitState) {
             super.fetchRecords(splitState);
             return new RecordBatch(Collections.emptyList(), 0L, false);
+        }
+    }
+
+    static class RecordReturningReader extends CountingReader {
+        public RecordReturningReader(
+                Map<String, KinesisShardMetrics> shardMetricGroupMap, Configuration configuration) {
+            super(shardMetricGroupMap, configuration);
+        }
+
+        @Override
+        protected RecordBatch fetchRecords(KinesisShardSplitState splitState) {
+            super.fetchRecords(splitState);
+            Record record =
+                    Record.builder()
+                            .data(SdkBytes.fromUtf8String("data"))
+                            .sequenceNumber("1")
+                            .partitionKey("key")
+                            .build();
+            return new RecordBatch(Collections.singletonList(record), 0L, false);
         }
     }
 
